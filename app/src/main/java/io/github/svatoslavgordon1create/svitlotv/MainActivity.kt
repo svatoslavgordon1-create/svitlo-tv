@@ -34,6 +34,7 @@ class MainActivity : Activity() {
     private lateinit var smoothBtn: Button
     private lateinit var satBtn: Button
     private lateinit var edgeBtn: Button
+    private lateinit var moodBtn: Button
     private var testStep = 0
 
     private val mint = Color.rgb(124, 242, 214)
@@ -64,6 +65,9 @@ class MainActivity : Activity() {
         edgeBtn = button("") { Settings.edge = next(Settings.edge, listOf(20, 35, 50)); changed() }
         listOf(briBtn, fxBtn, smoothBtn, satBtn, edgeBtn).forEach { col.addView(it) }
         col.addView(button("⇄  Поміняти палки місцями") { Sticks.swap(); toast("Палки помінялись місцями") })
+        moodBtn = button("✨  Світло за настроєм (ШІ)") { if (MoodService.running) stopMood() else askMood() }
+        col.addView(moodBtn)
+        col.addView(button("🔑  Ключ нейромережі") { askKey() })
         col.addView(button("🎨  Перевірка кольорів") { testColours() })
         col.addView(button("⏏  Відпустити палки (щоб керувати з телефона)") { release() })
         col.addView(text(
@@ -134,6 +138,7 @@ class MainActivity : Activity() {
         super.onActivityResult(requestCode, resultCode, data)
         if (requestCode != REQ_CAPTURE) return
         if (resultCode != RESULT_OK || data == null) { toast("Без дозволу на запис екрана Ambilight не працює"); return }
+        if (MoodService.running) startService(Intent(this, MoodService::class.java).setAction(MoodService.ACTION_STOP))
         val i = Intent(this, AmbilightService::class.java)
             .putExtra(AmbilightService.EXTRA_CODE, resultCode)
             .putExtra(AmbilightService.EXTRA_DATA, data)
@@ -142,6 +147,75 @@ class MainActivity : Activity() {
         main.postDelayed({ refresh() }, 500)
         // go back to the TV's home screen so the picture is the film, not this menu
         main.postDelayed({ moveTaskToBack(true) }, 1500)
+    }
+
+    // ---------- ✨ light for a mood (Claude) ----------
+
+    private val prefs get() = getSharedPreferences("svitlo_tv", Context.MODE_PRIVATE)
+
+    private fun input(hint: String, value: String, secret: Boolean = false) = android.widget.EditText(this).apply {
+        setText(value)
+        this.hint = hint
+        setSingleLine(true)
+        if (secret) inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
+        setPadding(dp(16), dp(12), dp(16), dp(12))
+    }
+
+    private fun askKey() {
+        val e = input("sk-ant-…", prefs.getString("aiKey", "") ?: "", secret = true)
+        android.app.AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+            .setTitle("Ключ нейромережі (Claude API)")
+            .setMessage("Ключ з console.anthropic.com → API Keys. Зберігається лише на цьому телевізорі й надсилається тільки в Anthropic.")
+            .setView(e)
+            .setPositiveButton("Зберегти") { _, _ ->
+                prefs.edit().putString("aiKey", e.text.toString().trim()).apply()
+                toast(if (e.text.isBlank()) "Ключ видалено" else "Ключ збережено")
+            }
+            .setNegativeButton("Скасувати", null)
+            .show()
+    }
+
+    private fun askMood() {
+        val key = prefs.getString("aiKey", "") ?: ""
+        if (key.isBlank()) { toast("Спершу введи ключ нейромережі"); askKey(); return }
+        if (Sticks.sticks.isEmpty()) {
+            if (Sticks.hasSaved()) Sticks.connectSaved() else { toast("Спершу знайди палки"); return }
+        }
+        val e = input("Настрій, фільм чи парфум: «затишний вечір», «Tobacco Vanille»", prefs.getString("lastMood", "") ?: "")
+        android.app.AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+            .setTitle("✨ Світло за настроєм")
+            .setMessage("Напиши або скажи в мікрофон пульта. Нейромережа за потреби пошукає в інтернеті й підбере кольори.")
+            .setView(e)
+            .setPositiveButton("Створити") { _, _ -> runMood(key, e.text.toString().trim()) }
+            .setNegativeButton("Скасувати", null)
+            .show()
+    }
+
+    private fun runMood(key: String, prompt: String) {
+        if (prompt.isBlank()) return
+        prefs.edit().putString("lastMood", prompt).apply()
+        status.text = "✨ Думаю над «$prompt»… (до хвилини, якщо шукаю в інтернеті)"
+        moodBtn.isEnabled = false
+        Thread {
+            val result = try { Result.success(AiMood.generate(key, prompt, webSearch = true)) } catch (e: Exception) { Result.failure(e) }
+            main.post {
+                moodBtn.isEnabled = true
+                result.onSuccess { m ->
+                    if (AmbilightService.running) startService(Intent(this, AmbilightService::class.java).setAction(AmbilightService.ACTION_STOP))
+                    MoodService.current = m
+                    ContextCompat.startForegroundService(this, Intent(this, MoodService::class.java))
+                    toast("✨ ${m.name}: ${m.explanation}")
+                }.onFailure { err ->
+                    toast(if (err is AiMood.AiError) err.message ?: "Помилка" else "Немає зв'язку з нейромережею: ${err.message ?: err}")
+                }
+                main.postDelayed({ refresh() }, 400)
+            }
+        }.start()
+    }
+
+    private fun stopMood() {
+        startService(Intent(this, MoodService::class.java).setAction(MoodService.ACTION_STOP))
+        main.postDelayed({ refresh() }, 300)
     }
 
     private fun testColours() {
@@ -176,8 +250,11 @@ class MainActivity : Activity() {
     private fun refresh() {
         val amb = if (AmbilightService.running) "Ambilight: працює" + (if (AmbilightService.status.startsWith("Екран чорний")) " (екран чорний: захищений сервіс?)" else "")
                   else "Ambilight: вимкнено"
-        status.text = "Палки: " + Sticks.statusText() + "\n" + amb
+        val mood = MoodService.current
+        val moodLine = if (MoodService.running && mood != null) "\nЗа настроєм: ${mood.name}" else ""
+        status.text = "Палки: " + Sticks.statusText() + "\n" + amb + moodLine
         startBtn.text = if (AmbilightService.running) "■  Зупинити Ambilight" else "▶  Увімкнути Ambilight"
+        if (::moodBtn.isInitialized) moodBtn.text = if (MoodService.running) "■  Зупинити світло за настроєм" else "✨  Світло за настроєм (ШІ)"
     }
 
     private fun next(v: Int, list: List<Int>) = list[(list.indexOf(v).coerceAtLeast(0) + 1) % list.size]

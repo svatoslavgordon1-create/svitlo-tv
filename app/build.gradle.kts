@@ -39,12 +39,25 @@ android {
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
+        // the Claude SDK uses java.time and friends: make them work on older Android TVs
+        isCoreLibraryDesugaringEnabled = true
     }
     kotlinOptions {
         jvmTarget = "17"
+    }
+    packaging {
+        resources {
+            excludes += setOf(
+                "META-INF/DEPENDENCIES", "META-INF/LICENSE*", "META-INF/NOTICE*", "META-INF/INDEX.LIST",
+                "META-INF/*.version", "META-INF/versions/9/OSGI-INF/MANIFEST.MF", "META-INF/FastDoubleParser-*"
+            )
+        }
     }
 }
 
 dependencies {
     implementation("androidx.core:core-ktx:1.13.1")
+    // official Claude SDK, for "Світло за настроєм"
+    implementation("com.anthropic:anthropic-java:3.8.0")
+    coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.0.4")
 }
