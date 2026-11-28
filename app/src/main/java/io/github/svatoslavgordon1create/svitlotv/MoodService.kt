@@ -47,11 +47,11 @@ class MoodService : Service() {
         if (wake == null) wake = (getSystemService(POWER_SERVICE) as PowerManager)
             .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "svitlo:mood").apply { setReferenceCounted(false); acquire() }
 
+        start = SystemClock.elapsedRealtime()   // a new scenario starts from its beginning
         if (thread == null) {
             val t = HandlerThread("svitlo-mood").also { it.start() }
             thread = t
             handler = Handler(t.looper)
-            start = SystemClock.elapsedRealtime()
             handler?.post(frame)
         }
         running = true
@@ -63,9 +63,9 @@ class MoodService : Service() {
             val m = current
             if (m != null) {
                 val t = (SystemClock.elapsedRealtime() - start) / 1000.0
-                val k = m.brightness / 100f * Settings.brightness / 100f
+                val k = Settings.brightness / 100f
                 for (i in 0..1) {
-                    val c = MoodEngine.color(m, t, i)
+                    val c = ScenarioEngine.color(m, i, t)
                     Sticks.setColor(i, g(c[0] * k), g(c[1] * k), g(c[2] * k))
                 }
             }
@@ -96,7 +96,7 @@ class MoodService : Service() {
         const val ACTION_STOP = "stop"
         private const val CHANNEL = "mood"
         private const val NOTIF_ID = 8
-        @Volatile var current: Mood? = null
+        @Volatile var current: Scenario? = null
         @Volatile var running = false
     }
 }

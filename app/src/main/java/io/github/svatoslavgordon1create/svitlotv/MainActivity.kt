@@ -65,8 +65,9 @@ class MainActivity : Activity() {
         edgeBtn = button("") { Settings.edge = next(Settings.edge, listOf(20, 35, 50)); changed() }
         listOf(briBtn, fxBtn, smoothBtn, satBtn, edgeBtn).forEach { col.addView(it) }
         col.addView(button("⇄  Поміняти палки місцями") { Sticks.swap(); toast("Палки помінялись місцями") })
-        moodBtn = button("✨  Світло за настроєм (ШІ)") { if (MoodService.running) stopMood() else askMood() }
+        moodBtn = button("✨  Нова анімація від ШІ") { if (MoodService.running) stopMood() else askMood() }
         col.addView(moodBtn)
+        col.addView(button("📚  Мої сценарії") { showSaved() })
         col.addView(button("🔑  Ключ нейромережі") { askKey() })
         col.addView(button("🎨  Перевірка кольорів") { testColours() })
         col.addView(button("⏏  Відпустити палки (щоб керувати з телефона)") { release() })
@@ -181,10 +182,10 @@ class MainActivity : Activity() {
         if (Sticks.sticks.isEmpty()) {
             if (Sticks.hasSaved()) Sticks.connectSaved() else { toast("Спершу знайди палки"); return }
         }
-        val e = input("Настрій, фільм чи парфум: «затишний вечір», «Tobacco Vanille»", prefs.getString("lastMood", "") ?: "")
+        val e = input("«падаюча комета з фіолетовим хвостом», «гроза з блискавками»", prefs.getString("lastMood", "") ?: "")
         android.app.AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
-            .setTitle("✨ Світло за настроєм")
-            .setMessage("Напиши або скажи в мікрофон пульта. Нейромережа за потреби пошукає в інтернеті й підбере кольори.")
+            .setTitle("✨ Нова анімація від ШІ")
+            .setMessage("Опиши ефект або настрій (можна сказати в мікрофон пульта). Нейромережа складе сценарій, увімкне його й збереже в «Мої сценарії».")
             .setView(e)
             .setPositiveButton("Створити") { _, _ -> runMood(key, e.text.toString().trim()) }
             .setNegativeButton("Скасувати", null)
@@ -200,17 +201,47 @@ class MainActivity : Activity() {
             val result = try { Result.success(AiMood.generate(key, prompt, webSearch = true)) } catch (e: Exception) { Result.failure(e) }
             main.post {
                 moodBtn.isEnabled = true
-                result.onSuccess { m ->
-                    if (AmbilightService.running) startService(Intent(this, AmbilightService::class.java).setAction(AmbilightService.ACTION_STOP))
-                    MoodService.current = m
-                    ContextCompat.startForegroundService(this, Intent(this, MoodService::class.java))
-                    toast("✨ ${m.name}: ${m.explanation}")
+                result.onSuccess { json ->
+                    val s = ScenarioEngine.sanitize(json)
+                    json.put("name", s.name)
+                    AiMood.save(this, json, prompt)     // local database: replay any time from «Мої сценарії»
+                    play(s)
+                    toast("✨ ${s.name}: ${s.explanation}")
                 }.onFailure { err ->
                     toast(if (err is AiMood.AiError) err.message ?: "Помилка" else "Немає зв'язку з нейромережею: ${err.message ?: err}")
                 }
                 main.postDelayed({ refresh() }, 400)
             }
         }.start()
+    }
+
+    private fun play(s: Scenario) {
+        if (AmbilightService.running) startService(Intent(this, AmbilightService::class.java).setAction(AmbilightService.ACTION_STOP))
+        if (Sticks.sticks.isEmpty() && Sticks.hasSaved()) Sticks.connectSaved()
+        MoodService.current = s
+        ContextCompat.startForegroundService(this, Intent(this, MoodService::class.java))
+        main.postDelayed({ refresh() }, 400)
+    }
+
+    /** Saved AI scenarios: play one, or delete it. */
+    private fun showSaved() {
+        val list = AiMood.all(this).reversed()
+        if (list.isEmpty()) { toast("Ще немає збережених сценаріїв: створи перший через «Світло за настроєм»"); return }
+        val names = list.map { it.optString("name") }.toTypedArray()
+        android.app.AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+            .setTitle("📚 Мої сценарії (${list.size})")
+            .setItems(names) { _, which ->
+                val json = list[which]
+                android.app.AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+                    .setTitle(json.optString("name"))
+                    .setMessage(json.optString("explanation") + (if (json.has("prompt")) "\n\nЗапит: «${json.optString("prompt")}»" else ""))
+                    .setPositiveButton("▶ Увімкнути") { _, _ -> play(ScenarioEngine.sanitize(json)) }
+                    .setNeutralButton("🗑 Видалити") { _, _ -> AiMood.delete(this, json.optString("name")); toast("Видалено") }
+                    .setNegativeButton("Назад", null)
+                    .show()
+            }
+            .setNegativeButton("Закрити", null)
+            .show()
     }
 
     private fun stopMood() {
@@ -254,7 +285,7 @@ class MainActivity : Activity() {
         val moodLine = if (MoodService.running && mood != null) "\nЗа настроєм: ${mood.name}" else ""
         status.text = "Палки: " + Sticks.statusText() + "\n" + amb + moodLine
         startBtn.text = if (AmbilightService.running) "■  Зупинити Ambilight" else "▶  Увімкнути Ambilight"
-        if (::moodBtn.isInitialized) moodBtn.text = if (MoodService.running) "■  Зупинити світло за настроєм" else "✨  Світло за настроєм (ШІ)"
+        if (::moodBtn.isInitialized) moodBtn.text = if (MoodService.running) "■  Зупинити ШІ-анімацію" else "✨  Нова анімація від ШІ"
     }
 
     private fun next(v: Int, list: List<Int>) = list[(list.indexOf(v).coerceAtLeast(0) + 1) % list.size]

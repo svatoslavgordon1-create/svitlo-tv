@@ -1,67 +1,94 @@
 package io.github.svatoslavgordon1create.svitlotv
 
+import android.content.Context
 import com.anthropic.client.okhttp.AnthropicOkHttpClient
 import com.anthropic.core.JsonValue
 import com.anthropic.core.jsonMapper
 import com.anthropic.errors.AnthropicServiceException
-import com.anthropic.errors.UnauthorizedException
 import com.anthropic.errors.RateLimitException
+import com.anthropic.errors.UnauthorizedException
 import com.anthropic.models.messages.MessageCreateParams
 import com.anthropic.models.messages.OutputConfig
 import com.anthropic.models.messages.StopReason
 import com.anthropic.models.messages.Tool
 import com.anthropic.models.messages.WebSearchTool20260209
+import org.json.JSONArray
 import org.json.JSONObject
 
-/** Asks Claude (with web search) for a light that matches the user's mood. Blocking: call off the main thread. */
+/**
+ * Asks Claude (with web search) to write a full light scenario (JSON, see ScenarioEngine)
+ * for a description like «падаюча комета з фіолетовим хвостом». Blocking: call off the main thread.
+ * Scenarios are kept in a small local database (SharedPreferences, JSON array).
+ */
 object AiMood {
-    private const val SYSTEM = """Ти світлодизайнер для двох RGB LED-палок (кожна палка світиться одним кольором на всю довжину; палок дві, вони стоять за телевізором).
-Користувач описує настрій, подію, місце, фільм, пісню або парфум. Підбери світло, яке передає цей настрій.
-Якщо в запиті є назва конкретної речі (парфум, фільм, пісня, бренд, місце) і ти не впевнений у її характері, пошукай в інтернеті: для парфуму — ноти й настрій, для фільму чи пісні — атмосферу.
-Потім обов'язково виклич інструмент set_light рівно один раз.
-Рухи (motion): flow — кольори плавно перетікають; xfade — колір перетікає з однієї палки в іншу; pulse — пульсація; breathe — повільне дихання;
-drift — живе тихе мерехтіння; sparkle — іскри; comet — спалах і згасання; wave — хвиля між палками; updown — розгоряється й гасне, палки по черзі;
-pendulum — світло гойдається між палками; mirror — палки в протилежних кольорах; twinkle — мерехтіння; pingpong — світло перестрибує;
-heart — серцебиття; chase — колір наздоганяє колір; jump — різкі стрибки кольорів; glitch — збої; strobe — стробоскоп (тільки для дуже енергійного).
-Кольори добирай насичені й такі, що гарно виглядають на світлодіодах (уникай сірих і брудних відтінків).
-speed: 0.2 дуже повільно … 1 звичайно … 3 дуже швидко. offset: 0 — палки однакові, 0.5 — зсунуті, 1 — максимально різні.
-brightness: 5–100. Назва й пояснення — українською, пояснення 1–2 речення."""
+    private const val SYSTEM = """Ти світлодизайнер і програміст світлових сценаріїв для двох RGB LED-палок за телевізором.
+Кожна палка світиться ОДНИМ кольором на всю довжину; палка 1 зліва, палка 2 справа. «Рух», «напрямок», «хвіст» і «падіння» передаються часом: щось спалахує на одній палці, потім на іншій, і згасає з хвостом.
+Користувач описує ефект, настрій, подію, фільм, пісню чи парфум. Якщо це назва конкретної речі і ти не впевнений у її характері, коротко пошукай в інтернеті.
+Потім обов'язково виклич create_scenario рівно один раз з повним сценарієм.
+Сценарій: loop_ms, background (#RRGGBB, часто #000000), brightness (5–100), layers (1–6, змішуються по черзі).
+Шар: type, colors (1–7 #RRGGBB), blend (max | add | over), intensity (0–1), start_ms/end_ms (вікно в циклі), і параметри типу:
+- glow: cycle_ms (0 — статично), smooth, stick_offset (0–1).
+- pulse: period_ms, attack_ms, hold_ms, decay_ms, min (0–1), stick_offset (0.5 — по черзі), color_step.
+- comet: colors[0] голова, colors[1] хвіст; direction 1to2 | 2to1 | bounce | random; travel_ms, tail_ms (довжина хвоста), pause_ms, explode, explode_ms, explode_color.
+- flash: random (true — гроза; false — регулярно з period_ms), rate_per_min, flash_ms, decay_ms, double_prob, both_prob.
+- flicker: speed (0.2–5), depth (0–1), colors від тьмяного до яскравого.
+- sparkle: density (0–1), flash_ms, decay_ms.
+- wave: period_ms, stick_offset, min.
+Гроза = темно-синій flicker + flash (random, double_prob≈0.5). Падаюча комета = comet на чорному фоні (+ explode, якщо просять вибух).
+Кольори насичені, гарні на світлодіодах. name — 2–4 слова українською, explanation — 1–2 речення українською."""
 
-    private fun prop(vararg kv: Pair<String, Any>) = JsonValue.from(mapOf(*kv))
+    private fun p(vararg kv: Pair<String, Any>) = JsonValue.from(mapOf(*kv))
+
+    private val LAYER_SCHEMA = mapOf(
+        "type" to "object",
+        "required" to listOf("type", "colors"),
+        "properties" to mapOf(
+            "type" to mapOf("type" to "string", "enum" to ScenarioEngine.LAYERS),
+            "colors" to mapOf("type" to "array", "items" to mapOf("type" to "string")),
+            "blend" to mapOf("type" to "string", "enum" to ScenarioEngine.BLENDS),
+            "intensity" to mapOf("type" to "number"), "start_ms" to mapOf("type" to "integer"), "end_ms" to mapOf("type" to "integer"),
+            "cycle_ms" to mapOf("type" to "integer"), "smooth" to mapOf("type" to "boolean"), "stick_offset" to mapOf("type" to "number"),
+            "period_ms" to mapOf("type" to "integer"), "attack_ms" to mapOf("type" to "integer"), "hold_ms" to mapOf("type" to "integer"),
+            "decay_ms" to mapOf("type" to "integer"), "min" to mapOf("type" to "number"), "color_step" to mapOf("type" to "boolean"),
+            "direction" to mapOf("type" to "string", "enum" to listOf("1to2", "2to1", "bounce", "random")),
+            "travel_ms" to mapOf("type" to "integer"), "tail_ms" to mapOf("type" to "integer"), "pause_ms" to mapOf("type" to "integer"),
+            "explode" to mapOf("type" to "boolean"), "explode_ms" to mapOf("type" to "integer"), "explode_color" to mapOf("type" to "string"),
+            "random" to mapOf("type" to "boolean"), "rate_per_min" to mapOf("type" to "number"), "flash_ms" to mapOf("type" to "integer"),
+            "double_prob" to mapOf("type" to "number"), "both_prob" to mapOf("type" to "number"),
+            "speed" to mapOf("type" to "number"), "depth" to mapOf("type" to "number"), "density" to mapOf("type" to "number"),
+        ),
+    )
 
     private val TOOL: Tool = Tool.builder()
-        .name("set_light")
-        .description("Увімкнути на двох LED-палках анімацію, що передає настрій користувача.")
-        .strict(true)
+        .name("create_scenario")
+        .description("Створити й увімкнути світловий сценарій на двох LED-палках.")
         .inputSchema(Tool.InputSchema.builder()
             .properties(Tool.InputSchema.Properties.builder()
-                .putAdditionalProperty("name", prop("type" to "string", "description" to "Коротка назва українською, 2–4 слова"))
-                .putAdditionalProperty("colors", prop("type" to "array", "items" to mapOf("type" to "string"), "description" to "Від 2 до 7 кольорів #RRGGBB"))
-                .putAdditionalProperty("motion", prop("type" to "string", "enum" to MoodEngine.MOTIONS))
-                .putAdditionalProperty("speed", prop("type" to "number", "description" to "0.2–3"))
-                .putAdditionalProperty("offset", prop("type" to "number", "description" to "0–1"))
-                .putAdditionalProperty("brightness", prop("type" to "integer", "description" to "5–100"))
-                .putAdditionalProperty("explanation", prop("type" to "string", "description" to "1–2 речення українською"))
+                .putAdditionalProperty("name", p("type" to "string"))
+                .putAdditionalProperty("explanation", p("type" to "string"))
+                .putAdditionalProperty("loop_ms", p("type" to "integer"))
+                .putAdditionalProperty("background", p("type" to "string"))
+                .putAdditionalProperty("brightness", p("type" to "integer"))
+                .putAdditionalProperty("layers", p("type" to "array", "items" to LAYER_SCHEMA))
                 .build())
-            .required(listOf("name", "colors", "motion", "speed", "offset", "brightness", "explanation"))
-            .putAdditionalProperty("additionalProperties", JsonValue.from(false))
+            .required(listOf("name", "explanation", "loop_ms", "background", "brightness", "layers"))
             .build())
         .build()
 
     class AiError(message: String) : Exception(message)
 
-    fun generate(apiKey: String, prompt: String, webSearch: Boolean): Mood {
+    /** Returns the scenario JSON (already sanitized when it is played). */
+    fun generate(apiKey: String, prompt: String, webSearch: Boolean): JSONObject {
         val client = AnthropicOkHttpClient.builder().apiKey(apiKey).build()
         try {
             val b = MessageCreateParams.builder()
                 .model("claude-opus-5-5")
-                .maxTokens(8000L)
+                .maxTokens(12000L)
                 .system(SYSTEM)
-                .outputConfig(OutputConfig.builder().effort(OutputConfig.Effort.LOW).build())
+                .outputConfig(OutputConfig.builder().effort(OutputConfig.Effort.MEDIUM).build())
             if (webSearch) b.addTool(WebSearchTool20260209.builder().maxUses(3L).build())
             b.addTool(TOOL)
             b.addUserMessage(prompt)
-
             repeat(3) {
                 val msg = client.messages().create(b.build())
                 if (msg.stopReason().map { it == StopReason.REFUSAL }.orElse(false)) {
@@ -69,13 +96,12 @@ brightness: 5–100. Назва й пояснення — українською
                 }
                 for (block in msg.content()) {
                     val tu = block.toolUse().orElse(null) ?: continue
-                    if (tu.name() == "set_light") return parse(jsonMapper().writeValueAsString(tu._input()))
+                    if (tu.name() == "create_scenario") return JSONObject(jsonMapper().writeValueAsString(tu._input()))
                 }
-                // searched but did not finish (pause_turn) or answered in text: continue the same conversation
                 b.addMessage(msg.toParam())
-                if (msg.stopReason().map { it == StopReason.END_TURN }.orElse(false)) b.addUserMessage("Тепер виклич set_light.")
+                if (msg.stopReason().map { it == StopReason.END_TURN }.orElse(false)) b.addUserMessage("Тепер виклич create_scenario.")
             }
-            throw AiError("Нейромережа не повернула анімацію, спробуй ще раз")
+            throw AiError("Нейромережа не повернула сценарій, спробуй ще раз")
         } catch (e: UnauthorizedException) {
             throw AiError("Ключ не підходить: перевір ключ нейромережі")
         } catch (e: RateLimitException) {
@@ -87,28 +113,25 @@ brightness: 5–100. Назва й пояснення — українською
         }
     }
 
-    private fun parse(json: String): Mood {
-        val o = JSONObject(json)
-        val colors = mutableListOf<FloatArray>()
-        val arr = o.optJSONArray("colors")
-        if (arr != null) for (i in 0 until minOf(7, arr.length())) {
-            val s = arr.optString(i).trim()
-            if (Regex("^#[0-9a-fA-F]{6}$").matches(s)) {
-                val v = s.substring(1).toInt(16)
-                colors += floatArrayOf(((v shr 16) and 255).toFloat(), ((v shr 8) and 255).toFloat(), (v and 255).toFloat())
-            }
-        }
-        if (colors.isEmpty()) colors += floatArrayOf(255f, 106f, 0f)
-        if (colors.size == 1) colors += colors[0]
-        val motion = o.optString("motion").let { if (it in MoodEngine.MOTIONS) it else "flow" }
-        return Mood(
-            name = o.optString("name", "Мій настрій").take(40),
-            colors = colors,
-            motion = motion,
-            speed = o.optDouble("speed", 1.0).toFloat().coerceIn(.2f, 3f),
-            offset = o.optDouble("offset", .5).toFloat().coerceIn(0f, 1f),
-            brightness = o.optInt("brightness", 80).coerceIn(5, 100),
-            explanation = o.optString("explanation", ""),
-        )
+    // ---------- local database of scenarios ----------
+
+    private fun prefs(ctx: Context) = ctx.getSharedPreferences("svitlo_tv", Context.MODE_PRIVATE)
+
+    fun all(ctx: Context): List<JSONObject> {
+        val arr = try { JSONArray(prefs(ctx).getString("scenarios", "[]")) } catch (_: Exception) { JSONArray() }
+        return (0 until arr.length()).mapNotNull { arr.optJSONObject(it) }
+    }
+
+    fun save(ctx: Context, s: JSONObject, prompt: String) {
+        s.put("prompt", prompt.take(200))
+        s.put("created", System.currentTimeMillis())
+        val list = all(ctx).filter { it.optString("name") != s.optString("name") }.toMutableList()
+        list += s
+        prefs(ctx).edit().putString("scenarios", JSONArray(list.takeLast(100)).toString()).apply()
+    }
+
+    fun delete(ctx: Context, name: String) {
+        val list = all(ctx).filter { it.optString("name") != name }
+        prefs(ctx).edit().putString("scenarios", JSONArray(list).toString()).apply()
     }
 }
