@@ -162,11 +162,15 @@ class MainActivity : Activity() {
         setPadding(dp(16), dp(12), dp(16), dp(12))
     }
 
+    /** The key typed on this TV, otherwise the one built into the owner's private APK. */
+    private fun aiKey(): String = (prefs.getString("aiKey", "") ?: "").ifBlank { BuildConfig.GEMINI_KEY }
+
     private fun askKey() {
-        val e = input("sk-ant-…", prefs.getString("aiKey", "") ?: "", secret = true)
+        val e = input("AIza… або sk-ant-…", prefs.getString("aiKey", "") ?: "", secret = true)
         android.app.AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
-            .setTitle("Ключ нейромережі (Claude API)")
-            .setMessage("Ключ з console.anthropic.com → API Keys. Зберігається лише на цьому телевізорі й надсилається тільки в Anthropic.")
+            .setTitle("Ключ нейромережі")
+            .setMessage((if (BuildConfig.GEMINI_KEY.isNotBlank()) "У цій збірці вже є твій ключ Gemini: тут можна нічого не вводити.\n\n" else "") +
+                "Безкоштовно: ключ Gemini з aistudio.google.com (починається з AIza). Платно: ключ Claude з console.anthropic.com (sk-ant-). Зберігається лише на цьому телевізорі.")
             .setView(e)
             .setPositiveButton("Зберегти") { _, _ ->
                 prefs.edit().putString("aiKey", e.text.toString().trim()).apply()
@@ -177,7 +181,7 @@ class MainActivity : Activity() {
     }
 
     private fun askMood() {
-        val key = prefs.getString("aiKey", "") ?: ""
+        val key = aiKey()
         if (key.isBlank()) { toast("Спершу введи ключ нейромережі"); askKey(); return }
         if (Sticks.sticks.isEmpty()) {
             if (Sticks.hasSaved()) Sticks.connectSaved() else { toast("Спершу знайди палки"); return }

@@ -79,6 +79,79 @@ object AiMood {
 
     /** Returns the scenario JSON (already sanitized when it is played). */
     fun generate(apiKey: String, prompt: String, webSearch: Boolean): JSONObject {
+        // a Google key (AIza…) goes to the free Gemini API, an Anthropic key (sk-ant-…) to Claude
+        if (apiKey.startsWith("AIza")) return gemini(apiKey, prompt, webSearch)
+        return claude(apiKey, prompt, webSearch)
+    }
+
+    // ---------- Gemini (Google AI Studio, free tier) ----------
+    private const val GEM = "https://generativelanguage.googleapis.com/v1beta"
+    @Volatile private var gemModel: String? = null
+
+    private fun http(method: String, url: String, key: String, body: String?): Pair<Int, String> {
+        val c = (java.net.URL(url).openConnection() as java.net.HttpURLConnection)
+        c.requestMethod = method
+        c.connectTimeout = 15000; c.readTimeout = 90000
+        c.setRequestProperty("x-goog-api-key", key)
+        c.setRequestProperty("Content-Type", "application/json")
+        if (body != null) { c.doOutput = true; c.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) } }
+        val code = c.responseCode
+        val text = (if (code in 200..299) c.inputStream else c.errorStream)?.bufferedReader(Charsets.UTF_8)?.use { it.readText() } ?: ""
+        c.disconnect()
+        return code to text
+    }
+
+    private fun gemErr(code: Int, text: String): AiError {
+        val msg = try { JSONObject(text).optJSONObject("error")?.optString("message") ?: "" } catch (_: Exception) { "" }
+        return AiError(when {
+            code == 400 && msg.contains("API key", true) -> "Ключ не підходить: перевір ключ нейромережі"
+            code == 429 -> "Безкоштовний ліміт Gemini на зараз вичерпано: спробуй за хвилину або завтра"
+            code == 403 -> "Gemini відмовив у доступі: ${msg.take(120)}"
+            else -> "Gemini: помилка $code ${msg.take(120)}"
+        })
+    }
+
+    /** Newest free Flash-Lite model (largest daily quota), otherwise Flash. */
+    private fun pickModel(key: String): String {
+        gemModel?.let { return it }
+        val (code, text) = http("GET", "$GEM/models?pageSize=200", key, null)
+        if (code !in 200..299) throw gemErr(code, text)
+        val arr = JSONObject(text).optJSONArray("models") ?: JSONArray()
+        val names = (0 until arr.length()).mapNotNull { arr.optJSONObject(it) }.filter { m ->
+            val n = m.optString("name")
+            val methods = m.optJSONArray("supportedGenerationMethods")?.toString() ?: ""
+            methods.contains("generateContent") && n.contains("gemini") && n.contains("flash") &&
+                !Regex("image|tts|audio|live|thinking|exp|embedding|vision|omni").containsMatchIn(n)
+        }.map { it.optString("name").removePrefix("models/") }
+        fun ver(n: String) = Regex("gemini-(\\d+(?:\\.\\d+)?)").find(n)?.groupValues?.get(1)?.toDoubleOrNull() ?: 0.0
+        val best = names.maxByOrNull { (if (it.contains("flash-lite")) 1000.0 else 0.0) + ver(it) * 10 - (if (it.contains("preview")) 1 else 0) }
+            ?: throw AiError("Gemini не знайшов доступної моделі для цього ключа")
+        gemModel = best
+        return best
+    }
+
+    private fun gemini(key: String, prompt: String, webSearch: Boolean): JSONObject {
+        val model = pickModel(key)
+        val sys = SYSTEM.replace("Потім обов'язково виклич create_scenario рівно один раз з повним сценарієм.",
+            "Потім відповідай ЛИШЕ одним JSON-об'єктом сценарію, без ``` і без іншого тексту. Поля: name, explanation, loop_ms, background, brightness, layers.")
+        val body = JSONObject()
+            .put("systemInstruction", JSONObject().put("parts", JSONArray().put(JSONObject().put("text", sys))))
+            .put("contents", JSONArray().put(JSONObject().put("role", "user").put("parts", JSONArray().put(JSONObject().put("text", prompt)))))
+            .put("generationConfig", if (webSearch) JSONObject().put("temperature", 0.9) else JSONObject().put("temperature", 0.9).put("responseMimeType", "application/json"))
+        if (webSearch) body.put("tools", JSONArray().put(JSONObject().put("google_search", JSONObject())))
+        val (code, text) = http("POST", "$GEM/models/$model:generateContent", key, body.toString())
+        if (code == 404) gemModel = null
+        if (code !in 200..299) throw gemErr(code, text)
+        val parts = JSONObject(text).optJSONArray("candidates")?.optJSONObject(0)?.optJSONObject("content")?.optJSONArray("parts")
+            ?: throw AiError("Gemini не відповів, спробуй ще раз")
+        val out = (0 until parts.length()).joinToString("") { parts.optJSONObject(it)?.optString("text") ?: "" }
+        val a = out.indexOf('{'); val b = out.lastIndexOf('}')
+        if (a < 0 || b <= a) throw AiError("Gemini повернув не сценарій: ${out.take(100)}")
+        return JSONObject(out.substring(a, b + 1))
+    }
+
+    // ---------- Claude (Anthropic) ----------
+    private fun claude(apiKey: String, prompt: String, webSearch: Boolean): JSONObject {
         val client = AnthropicOkHttpClient.builder().apiKey(apiKey).build()
         try {
             val b = MessageCreateParams.builder()
