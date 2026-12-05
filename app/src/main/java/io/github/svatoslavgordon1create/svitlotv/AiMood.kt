@@ -79,9 +79,9 @@ object AiMood {
 
     /** Returns the scenario JSON (already sanitized when it is played). */
     fun generate(apiKey: String, prompt: String, webSearch: Boolean): JSONObject {
-        // a Google key (AIza…) goes to the free Gemini API, an Anthropic key (sk-ant-…) to Claude
-        if (apiKey.startsWith("AIza")) return gemini(apiKey, prompt, webSearch)
-        return claude(apiKey, prompt, webSearch)
+        // an Anthropic key (sk-ant-…) goes to Claude; anything else is a Google key (AIza… or the newer AQ.… format) for Gemini
+        if (apiKey.startsWith("sk-ant")) return claude(apiKey, prompt, webSearch)
+        return gemini(apiKey, prompt, webSearch)
     }
 
     // ---------- Gemini (Google AI Studio, free tier) ----------
